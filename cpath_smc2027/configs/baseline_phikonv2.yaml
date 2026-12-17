@@ -1,0 +1,66 @@
+# Baseline Configuration: Frozen Phikon-v2 + Gated ABMIL (IEEE SMC 2027)
+# Update paths below to match your Google Drive / Colab / Local GPU environment.
+
+project:
+  name: "cpath_smc2027_baseline_phikonv2_abmil"
+  seed: 42
+
+paths:
+  # Workspace / Storage Root (e.g., /content/drive/MyDrive/cpath_smc2027 on Colab)
+  storage_root: "/home/antigravity/CPath_Research/cpath_smc2027"
+  # Raw WSI (.svs/.tiff/.ndpi) or pre-tiled patch directory (e.g., SICAPv2 / PANDA)
+  raw_data_dir: "/content/drive/MyDrive/cpath_smc2027/raw_data"
+  # Metadata CSV with columns: slide_id, patient_id, label (0-5), center
+  metadata_csv: "/content/drive/MyDrive/cpath_smc2027/data/metadata.csv"
+  splits_dir: "data/splits"
+  features_dir: "data/features_phikonv2"
+  outputs_dir: "outputs/baseline_abmil"
+  # Local Fast SSD Cache (used during training so PyTorch never reads directly from Drive)
+  local_cache_dir: "/tmp/cpath_cache"
+
+extraction:
+  model_name: "owkin/phikon-v2"
+  embedding_dim: 1024
+  patch_size: 224
+  wsi_level: 0
+  tissue_threshold: 0.15
+  batch_size: 32
+  num_workers: 2
+  dtype: "float16"
+  # "auto" detects raw WSI/image files vs per-slide patch directories
+  input_mode: "auto"
+  # Optional cap on max patches per slide (null = extract all tissue patches)
+  max_patches_per_slide: null
+
+splitting:
+  # Center name held out as fixed OOD Test Set (e.g., "radboud" or "sicapv2")
+  ood_center: "radboud"
+  # Optional: if using a single-center dataset with an official test column (e.g., SICAPv2),
+  # set official_split_col: "split" and official_test_value: "test" (leave null to use ood_center)
+  official_split_col: null
+  official_test_value: "test"
+  n_splits: 5
+  seed: 42
+
+model:
+  name: "gated_abmil"
+  input_dim: 1024
+  hidden_dim: 256
+  attention_dim: 128
+  dropout: 0.25
+  num_classes: 6
+
+training:
+  epochs: 30
+  early_stopping_patience: 7
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  grad_accum_steps: 8
+  max_grad_norm: 1.0
+  use_amp: true
+  num_workers: 0
+  seed: 42
+
+evaluation:
+  ece_bins: 15
+  coverage_target: 0.80
