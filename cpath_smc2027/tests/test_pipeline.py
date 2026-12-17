@@ -154,3 +154,38 @@ def test_otsu_tissue_mask_separates_white_background():
     mask = compute_otsu_tissue_mask(img)
     assert mask[64, 64]
     assert not mask[5, 5]
+
+
+def test_sicapv2_coord_parser_and_isup_mapping(tmp_path: Path):
+    from extract_phikonv2 import parse_coords_from_filename
+    from prepare_dataset import gleason_to_isup, patch_grades_to_isup, prepare_panda_local
+
+    x, y = parse_coords_from_filename(
+        Path("16B0001851_Block_Region_1_0_0_xini_6803_yini_59786.jpg"), fallback_idx=0
+    )
+    assert (x, y) == (6803, 59786)
+
+    assert gleason_to_isup(0, 0) == 0
+    assert gleason_to_isup(3, 3) == 1
+    assert gleason_to_isup(3, 4) == 2
+    assert gleason_to_isup(4, 3) == 3
+    assert gleason_to_isup(4, 4) == 4
+    assert gleason_to_isup(3, 5) == 4
+    assert gleason_to_isup(4, 5) == 5
+    assert gleason_to_isup(5, 5) == 5
+
+    assert patch_grades_to_isup(["NC", "NC"]) == 0
+    assert patch_grades_to_isup(["NC", "G3", "G3", "G4"]) == 2  # 3+4 -> ISUP 2
+    assert patch_grades_to_isup(["G4", "G4", "G3"]) == 3        # 4+3 -> ISUP 3
+
+    panda_csv = tmp_path / "train.csv"
+    pd.DataFrame([
+        {"image_id": "s1", "data_provider": "karolinska", "isup_grade": 2},
+        {"image_id": "s2", "data_provider": "radboud", "isup_grade": 4},
+    ]).to_csv(panda_csv, index=False)
+    out_meta = tmp_path / "metadata_panda.csv"
+    prepare_panda_local(panda_csv, out_meta)
+    df = pd.read_csv(out_meta)
+    assert list(df.columns) == ["slide_id", "patient_id", "label", "center"]
+    assert df["center"].tolist() == ["karolinska", "radboud"]
+

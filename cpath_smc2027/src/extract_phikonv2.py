@@ -118,6 +118,10 @@ def locate_slide_source(raw_data_dir: Path, slide_id: str, input_mode: str = "au
 def parse_coords_from_filename(path: Path, fallback_idx: int) -> Tuple[int, int]:
     """Extract (x, y) coordinates from common patch naming patterns or return fallback."""
     stem = path.stem
+    # SICAPv2 pattern: ..._xini_6803_yini_59786
+    m_sicap = re.search(r"xini_(\d+)_yini_(\d+)", stem, flags=re.IGNORECASE)
+    if m_sicap:
+        return int(m_sicap.group(1)), int(m_sicap.group(2))
     m = re.search(r"x(\d+)[_\-]y(\d+)", stem, flags=re.IGNORECASE)
     if m:
         return int(m.group(1)), int(m.group(2))
