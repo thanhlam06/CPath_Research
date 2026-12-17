@@ -387,9 +387,9 @@ def download_kaggle_slide(
     tmp_dir: Path,
     remote_prefix: str = "train_images",
     ext: str = ".tiff",
-    max_retries: int = 2,
+    max_retries: int = 5,
 ) -> Path:
-    """Download a single WSI slide from a Kaggle competition into tmp_dir (handles zip & retries)."""
+    """Download a single WSI slide from a Kaggle competition into tmp_dir (handles zip, 429 backoff & retries)."""
     import subprocess
 
     slide_tmp = tmp_dir / slide_id
@@ -416,17 +416,30 @@ def download_kaggle_slide(
             text=True,
         )
         if proc.returncode == 0:
-            return unpack_downloaded_slide(slide_tmp, slide_id, ext=ext)
-        last_err = (proc.stderr or proc.stdout or "").strip()
+            try:
+                return unpack_downloaded_slide(slide_tmp, slide_id, ext=ext)
+            except Exception as unpack_err:
+                last_err = f"unpack error: {unpack_err}"
+        else:
+            last_err = (proc.stderr or proc.stdout or "").strip()
+
         if "403" in last_err or "Forbidden" in last_err:
             raise RuntimeError(
                 f"Kaggle 403 Forbidden for '{competition}'. Please accept the competition rules once at "
                 f"https://www.kaggle.com/competitions/{competition}/rules then re-run.\nDetails: {last_err}"
             )
-        if attempt < max_retries:
-            time.sleep(2.0 * attempt)
 
-    raise RuntimeError(f"Failed to download {remote_file} from Kaggle '{competition}': {last_err}")
+        if attempt < max_retries:
+            is_rate_limit = ("429" in last_err) or ("Too Many Requests" in last_err)
+            wait_sec = (30.0 * attempt) if is_rate_limit else (5.0 * (2 ** (attempt - 1)))
+            print(
+                f"  [WARN] Kaggle download retry {attempt}/{max_retries} for {slide_id} "
+                f"(waiting {wait_sec:.0f}s): {last_err[:160]}",
+                flush=True,
+            )
+            time.sleep(wait_sec)
+
+    raise RuntimeError(f"Failed to download {remote_file} from Kaggle '{competition}' after {max_retries} attempts: {last_err}")
 
 
 def run_extraction(
