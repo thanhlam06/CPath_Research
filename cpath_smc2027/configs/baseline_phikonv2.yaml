@@ -60,7 +60,12 @@ training:
   use_amp: true
   num_workers: 0
   seed: 42
+  # Class imbalance & calibration settings ("none", "balanced", "sqrt_balanced")
+  class_weighting: "sqrt_balanced"
+  label_smoothing: 0.05
 
 evaluation:
   ece_bins: 15
   coverage_target: 0.80
+  temperature_scaling: true
+

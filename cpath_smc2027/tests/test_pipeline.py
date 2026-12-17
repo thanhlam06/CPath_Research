@@ -189,3 +189,55 @@ def test_sicapv2_coord_parser_and_isup_mapping(tmp_path: Path):
     assert list(df.columns) == ["slide_id", "patient_id", "label", "center"]
     assert df["center"].tolist() == ["karolinska", "radboud"]
 
+
+def test_diagnostics_temperature_scaling_and_class_weights(tmp_path: Path):
+    from metrics import (
+        compute_all_metrics_from_probs,
+        compute_per_class_diagnostics,
+        fit_temperature,
+        softmax_np,
+    )
+    from train import compute_class_weights
+
+    # Overconfident logits (50% accuracy at ~99.9% confidence) -> T > 1 reduces both NLL and ECE
+    y_true = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2, 0])
+    logits = np.full((10, 6), -5.0)
+    for i, y in enumerate(y_true):
+        logits[i, y] = 5.0
+    for i in range(5):
+        logits[i, (y_true[i] + 1) % 6] = 6.0  # 5 overconfident errors
+
+    raw_probs = softmax_np(logits)
+    raw_nll = float(-np.mean(np.log(np.clip(raw_probs[np.arange(len(y_true)), y_true], 1e-12, 1.0))))
+    raw_ece = compute_ece(y_true, raw_probs, n_bins=15)
+
+    temp = fit_temperature(logits, y_true)
+    assert temp > 1.0
+    cal_probs = softmax_np(logits / temp)
+    cal_nll = float(-np.mean(np.log(np.clip(cal_probs[np.arange(len(y_true)), y_true], 1e-12, 1.0))))
+    cal_m = compute_all_metrics_from_probs(y_true, cal_probs, ece_bins=15)
+    assert cal_nll < raw_nll
+    assert cal_m["ece"] < raw_ece
+
+    diag = compute_per_class_diagnostics(y_true, np.argmax(cal_probs, axis=1), num_classes=6)
+    assert len(diag["confusion_matrix"]) == 6
+    assert diag["per_class_support"]["0"] == 4
+    assert diag["per_class_support"]["5"] == 0
+
+    csv_p = tmp_path / "train_imbalanced.csv"
+    pd.DataFrame({
+        "slide_id": [f"s{i}" for i in range(10)],
+        "patient_id": [f"p{i}" for i in range(10)],
+        "label": [0] * 7 + [1] * 2 + [2] * 1,
+        "center": ["c"] * 10,
+    }).to_csv(csv_p, index=False)
+
+    assert compute_class_weights(csv_p, 6, "none") is None
+    w_bal = compute_class_weights(csv_p, 6, "balanced")
+    w_sqrt = compute_class_weights(csv_p, 6, "sqrt_balanced")
+    assert w_bal is not None and w_sqrt is not None
+    assert w_bal[2] > w_bal[1] > w_bal[0]
+    assert w_sqrt[2] > w_sqrt[1] > w_sqrt[0]
+    # sqrt_balanced should be less extreme than full balanced
+    assert (w_sqrt[2] / w_sqrt[0]) < (w_bal[2] / w_bal[0])
+

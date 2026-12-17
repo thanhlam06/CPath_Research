@@ -117,15 +117,15 @@ def compute_aurc_and_qwk_at_coverage(
     return aurc, qwk_cov
 
 
-def compute_all_metrics(
+def compute_all_metrics_from_probs(
     y_true: np.ndarray,
-    logits: np.ndarray,
+    probs: np.ndarray,
     ece_bins: int = 15,
     coverage_target: float = 0.80,
 ) -> Dict[str, float]:
-    """Compute all mandatory evaluation metrics from ground-truth labels and raw logits."""
+    """Compute all mandatory evaluation metrics from ground-truth labels and class probabilities."""
     y_true = np.asarray(y_true, dtype=np.int64)
-    probs = softmax_np(logits)
+    probs = np.asarray(probs, dtype=np.float64)
     y_pred = np.argmax(probs, axis=1)
 
     qwk = compute_qwk(y_true, y_pred)
@@ -144,3 +144,67 @@ def compute_all_metrics(
         "qwk_at_80": qwk_at_cov,
         "accuracy": acc,
     }
+
+
+def compute_all_metrics(
+    y_true: np.ndarray,
+    logits: np.ndarray,
+    ece_bins: int = 15,
+    coverage_target: float = 0.80,
+) -> Dict[str, float]:
+    """Compute all mandatory evaluation metrics from ground-truth labels and raw logits."""
+    probs = softmax_np(logits)
+    return compute_all_metrics_from_probs(
+        y_true=y_true,
+        probs=probs,
+        ece_bins=ece_bins,
+        coverage_target=coverage_target,
+    )
+
+
+def compute_per_class_diagnostics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    num_classes: int = 6,
+) -> Dict[str, object]:
+    """Compute confusion matrix, per-class F1, and support counts for error analysis."""
+    from sklearn.metrics import confusion_matrix
+
+    y_true = np.asarray(y_true, dtype=np.int64)
+    y_pred = np.asarray(y_pred, dtype=np.int64)
+    labels = list(range(num_classes))
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    f1s = f1_score(y_true, y_pred, labels=labels, average=None, zero_division=0)
+    supports = [int(np.sum(y_true == c)) for c in labels]
+
+    return {
+        "labels": labels,
+        "confusion_matrix": cm.tolist(),
+        "per_class_f1": {str(c): float(f1s[i]) for i, c in enumerate(labels)},
+        "per_class_support": {str(c): supports[i] for i, c in enumerate(labels)},
+    }
+
+
+def fit_temperature(
+    logits: np.ndarray,
+    y_true: np.ndarray,
+    t_min: float = 0.05,
+    t_max: float = 10.0,
+) -> float:
+    """Fit scalar temperature T > 0 by minimizing validation NLL (Temperature Scaling)."""
+    from scipy.optimize import minimize_scalar
+
+    logits = np.asarray(logits, dtype=np.float64)
+    y_true = np.asarray(y_true, dtype=np.int64)
+    if len(y_true) == 0:
+        return 1.0
+
+    def nll_fn(temp: float) -> float:
+        scaled = logits / temp
+        probs = softmax_np(scaled)
+        p_true = np.clip(probs[np.arange(len(y_true)), y_true], 1e-12, 1.0)
+        return float(-np.mean(np.log(p_true)))
+
+    res = minimize_scalar(nll_fn, bounds=(t_min, t_max), method="bounded")
+    return float(res.x) if res.success else 1.0
+

@@ -36,8 +36,43 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from dataset import WSIFeatureDataset, sync_features_to_cache, wsi_collate_fn
-from metrics import compute_all_metrics
+from metrics import (
+    compute_all_metrics,
+    compute_all_metrics_from_probs,
+    compute_per_class_diagnostics,
+    fit_temperature,
+    softmax_np,
+)
 from models.abmil import GatedABMIL
+
+
+def compute_class_weights(
+    train_csv: Path,
+    num_classes: int,
+    mode: str = "none",
+) -> Optional[torch.Tensor]:
+    """Compute per-class loss weights ('none', 'balanced', 'sqrt_balanced') from training labels."""
+    mode = (mode or "none").lower()
+    if mode == "none":
+        return None
+    labels = pd.read_csv(train_csv)["label"].astype(int).to_numpy()
+    counts = np.bincount(labels, minlength=num_classes).astype(np.float64)
+    total = float(len(labels))
+    present = counts > 0
+    weights = np.ones(num_classes, dtype=np.float64)
+    if np.any(present):
+        n_present = int(np.sum(present))
+        inv_freq = np.zeros(num_classes, dtype=np.float64)
+        inv_freq[present] = total / (n_present * counts[present])
+        if mode == "balanced":
+            weights[present] = inv_freq[present]
+        elif mode == "sqrt_balanced":
+            weights[present] = np.sqrt(inv_freq[present])
+        else:
+            raise ValueError(f"Unknown class_weighting mode: {mode}")
+        # Normalize so mean weight across present classes is 1.0
+        weights[present] = weights[present] / np.mean(weights[present])
+    return torch.tensor(weights, dtype=torch.float32)
 
 
 def resolve_path(base: Path, path_str: str) -> Path:
@@ -190,10 +225,19 @@ def train_one_fold(
 
     ece_bins = int(eval_cfg.get("ece_bins", 15))
     coverage_target = float(eval_cfg.get("coverage_target", 0.80))
+    use_temp_scaling = bool(eval_cfg.get("temperature_scaling", True))
+    num_classes = int(model_cfg.get("num_classes", 6))
+
+    cw_mode = str(train_cfg.get("class_weighting", "none"))
+    label_smoothing = float(train_cfg.get("label_smoothing", 0.0))
+    class_weights = compute_class_weights(train_csv, num_classes=num_classes, mode=cw_mode)
+    if class_weights is not None:
+        class_weights = class_weights.to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
-    criterion = nn.CrossEntropyLoss()
+    criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=label_smoothing)
+    eval_criterion = nn.CrossEntropyLoss()
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
     best_qwk = -float("inf")
@@ -205,7 +249,8 @@ def train_one_fold(
 
     print(
         f"\n--- Fold {fold} | train={len(train_ds)} val={len(val_ds)} ood={len(ood_ds)} "
-        f"| epochs={epochs} grad_accum={grad_accum} amp={amp_enabled} ---"
+        f"| epochs={epochs} grad_accum={grad_accum} amp={amp_enabled} "
+        f"| cw={cw_mode} ls={label_smoothing:.2f} ---"
     )
 
     for epoch in range(1, epochs + 1):
@@ -259,7 +304,7 @@ def train_one_fold(
         val_loss, val_metrics, _val_logits, _val_labels, _val_sids = evaluate_model(
             model,
             val_loader,
-            criterion,
+            eval_criterion,
             device,
             use_amp=use_amp,
             ece_bins=ece_bins,
@@ -320,28 +365,51 @@ def train_one_fold(
     model.load_state_dict(best_ckpt["model_state_dict"])
 
     _, id_val_metrics, id_val_logits, id_val_labels, _ = evaluate_model(
-        model, val_loader, criterion, device, use_amp=use_amp, ece_bins=ece_bins, coverage_target=coverage_target
+        model, val_loader, eval_criterion, device, use_amp=use_amp, ece_bins=ece_bins, coverage_target=coverage_target
     )
     _, ood_metrics, ood_logits, ood_labels, ood_sids = evaluate_model(
-        model, ood_loader, criterion, device, use_amp=use_amp, ece_bins=ece_bins, coverage_target=coverage_target
+        model, ood_loader, eval_criterion, device, use_amp=use_amp, ece_bins=ece_bins, coverage_target=coverage_target
     )
 
+    # Temperature scaling fitted on ID Val logits
+    temperature = fit_temperature(id_val_logits, id_val_labels) if use_temp_scaling else 1.0
+    id_val_cal_probs = softmax_np(id_val_logits / temperature)
+    ood_cal_probs = softmax_np(ood_logits / temperature)
+    id_val_cal_metrics = compute_all_metrics_from_probs(
+        id_val_labels, id_val_cal_probs, ece_bins=ece_bins, coverage_target=coverage_target
+    )
+    ood_cal_metrics = compute_all_metrics_from_probs(
+        ood_labels, ood_cal_probs, ece_bins=ece_bins, coverage_target=coverage_target
+    )
+
+    val_preds = np.argmax(id_val_logits, axis=1)
+    ood_preds = np.argmax(ood_logits, axis=1)
+    id_val_diag = compute_per_class_diagnostics(id_val_labels, val_preds, num_classes=num_classes)
+    ood_diag = compute_per_class_diagnostics(ood_labels, ood_preds, num_classes=num_classes)
+
     # Check for class collapse anomaly
-    val_unique_preds = len(np.unique(np.argmax(id_val_logits, axis=1)))
-    ood_unique_preds = len(np.unique(np.argmax(ood_logits, axis=1)))
+    val_unique_preds = len(np.unique(val_preds))
+    ood_unique_preds = len(np.unique(ood_preds))
     print(
-        f"  [Fold {fold} BEST @ ep {best_epoch}] "
-        f"ID Val QWK={id_val_metrics['qwk']:.4f} (pred classes={val_unique_preds}) | "
-        f"OOD Test QWK={ood_metrics['qwk']:.4f} (pred classes={ood_unique_preds})"
+        f"  [Fold {fold} BEST @ ep {best_epoch} | T={temperature:.3f}] "
+        f"ID Val QWK={id_val_metrics['qwk']:.4f} ECE={id_val_metrics['ece']:.4f}->{id_val_cal_metrics['ece']:.4f} | "
+        f"OOD QWK={ood_metrics['qwk']:.4f} F1={ood_metrics['macro_f1']:.4f} "
+        f"ECE={ood_metrics['ece']:.4f}->{ood_cal_metrics['ece']:.4f}"
     )
 
     return {
         "fold": fold,
         "best_epoch": best_epoch,
+        "temperature": float(temperature),
         "checkpoint": str(ckpt_path),
         "id_val_metrics": id_val_metrics,
+        "id_val_cal_metrics": id_val_cal_metrics,
         "ood_test_metrics": ood_metrics,
+        "ood_cal_metrics": ood_cal_metrics,
+        "id_val_diagnostics": id_val_diag,
+        "ood_diagnostics": ood_diag,
         "ood_logits": ood_logits,
+        "ood_cal_probs": ood_cal_probs,
         "ood_labels": ood_labels,
         "ood_slide_ids": ood_sids,
         "val_unique_pred_classes": int(val_unique_preds),
@@ -390,7 +458,18 @@ def summarize_metrics(metrics_list: List[Dict[str, float]]) -> Dict[str, Dict[st
     return out
 
 
-def format_markdown_report(stats: Dict, id_summary: Dict, ood_summary: Dict, ood_ens: Dict, anomalies: List[str]) -> str:
+def format_markdown_report(
+    stats: Dict,
+    id_summary: Dict,
+    id_cal_summary: Dict,
+    ood_summary: Dict,
+    ood_cal_summary: Dict,
+    ood_ens: Dict,
+    ood_cal_ens: Dict,
+    ood_ens_diag: Dict,
+    mean_temp: float,
+    anomalies: List[str],
+) -> str:
     lines = [
         "# Baseline Report: Frozen Phikon-v2 + Gated ABMIL",
         "",
@@ -399,6 +478,7 @@ def format_markdown_report(stats: Dict, id_summary: Dict, ood_summary: Dict, ood
         f"- **ID Pool (5-fold CV):** {stats['id_slides']} slides / {stats['id_patients']} patients",
         f"- **OOD Test Set:** {stats['ood_slides']} slides / {stats['ood_patients']} patients",
         f"- **Patches / Slide:** Mean = {stats['avg_patches_per_slide']:.1f} (Min = {stats['min_patches_per_slide']}, Max = {stats['max_patches_per_slide']})",
+        f"- **Mean Fitted Temperature (ID Val):** T = {mean_temp:.3f}",
         "",
         "## Evaluation Results (ID Validation vs. OOD Test)",
         "",
@@ -413,12 +493,28 @@ def format_markdown_report(stats: Dict, id_summary: Dict, ood_summary: Dict, ood
             f"{id_summary['qwk_at_80']['mean']:.4f} ± {id_summary['qwk_at_80']['std']:.4f} |"
         ),
         (
+            f"| **ID Val Calibrated (Mean ± Std)** | "
+            f"{id_cal_summary['qwk']['mean']:.4f} ± {id_cal_summary['qwk']['std']:.4f} | "
+            f"{id_cal_summary['macro_f1']['mean']:.4f} ± {id_cal_summary['macro_f1']['std']:.4f} | "
+            f"{id_cal_summary['ece']['mean']:.4f} ± {id_cal_summary['ece']['std']:.4f} | "
+            f"{id_cal_summary['aurc']['mean']:.4f} ± {id_cal_summary['aurc']['std']:.4f} | "
+            f"{id_cal_summary['qwk_at_80']['mean']:.4f} ± {id_cal_summary['qwk_at_80']['std']:.4f} |"
+        ),
+        (
             f"| **OOD Test (5-fold Mean ± Std)** | "
             f"{ood_summary['qwk']['mean']:.4f} ± {ood_summary['qwk']['std']:.4f} | "
             f"{ood_summary['macro_f1']['mean']:.4f} ± {ood_summary['macro_f1']['std']:.4f} | "
             f"{ood_summary['ece']['mean']:.4f} ± {ood_summary['ece']['std']:.4f} | "
             f"{ood_summary['aurc']['mean']:.4f} ± {ood_summary['aurc']['std']:.4f} | "
             f"{ood_summary['qwk_at_80']['mean']:.4f} ± {ood_summary['qwk_at_80']['std']:.4f} |"
+        ),
+        (
+            f"| **OOD Test Calibrated (Mean ± Std)** | "
+            f"{ood_cal_summary['qwk']['mean']:.4f} ± {ood_cal_summary['qwk']['std']:.4f} | "
+            f"{ood_cal_summary['macro_f1']['mean']:.4f} ± {ood_cal_summary['macro_f1']['std']:.4f} | "
+            f"{ood_cal_summary['ece']['mean']:.4f} ± {ood_cal_summary['ece']['std']:.4f} | "
+            f"{ood_cal_summary['aurc']['mean']:.4f} ± {ood_cal_summary['aurc']['std']:.4f} | "
+            f"{ood_cal_summary['qwk_at_80']['mean']:.4f} ± {ood_cal_summary['qwk_at_80']['std']:.4f} |"
         ),
         (
             f"| **OOD Test (5-fold Logit Ensemble)** | "
@@ -428,9 +524,35 @@ def format_markdown_report(stats: Dict, id_summary: Dict, ood_summary: Dict, ood
             f"{ood_ens['aurc']:.4f} | "
             f"{ood_ens['qwk_at_80']:.4f} |"
         ),
+        (
+            f"| **OOD Test (5-fold Calibrated Prob Ensemble)** | "
+            f"{ood_cal_ens['qwk']:.4f} | "
+            f"{ood_cal_ens['macro_f1']:.4f} | "
+            f"{ood_cal_ens['ece']:.4f} | "
+            f"{ood_cal_ens['aurc']:.4f} | "
+            f"{ood_cal_ens['qwk_at_80']:.4f} |"
+        ),
+        "",
+        "## OOD Per-Class Diagnostics (Calibrated Prob Ensemble)",
+        "",
+        "| Class | Support | F1 |",
+        "|---|---|---|",
+    ]
+    for c in ood_ens_diag["labels"]:
+        key = str(c)
+        lines.append(
+            f"| ISUP {c} | {ood_ens_diag['per_class_support'][key]} | {ood_ens_diag['per_class_f1'][key]:.4f} |"
+        )
+
+    lines.extend([
+        "",
+        "### OOD Confusion Matrix (rows=true, cols=pred)",
+        "```text",
+        "\n".join(str(row) for row in ood_ens_diag["confusion_matrix"]),
+        "```",
         "",
         "## Anomalies & Diagnostics",
-    ]
+    ])
     if anomalies:
         for a in anomalies:
             lines.append(f"- {a}")
@@ -520,17 +642,36 @@ def main() -> None:
 
     stats = collect_dataset_stats(splits_dir, cache_dir, n_splits=n_splits)
     id_summary = summarize_metrics([r["id_val_metrics"] for r in fold_results])
+    id_cal_summary = summarize_metrics([r["id_val_cal_metrics"] for r in fold_results])
     ood_summary = summarize_metrics([r["ood_test_metrics"] for r in fold_results])
+    ood_cal_summary = summarize_metrics([r["ood_cal_metrics"] for r in fold_results])
+    mean_temp = float(np.mean([r["temperature"] for r in fold_results]))
 
-    # Ensemble OOD logits across trained folds
+    # Ensemble OOD logits (legacy) & Calibrated Probabilities across trained folds
     ood_logits_ens = np.mean([r["ood_logits"] for r in fold_results], axis=0)
+    ood_cal_probs_ens = np.mean([r["ood_cal_probs"] for r in fold_results], axis=0)
     ood_labels = fold_results[0]["ood_labels"]
     eval_cfg = cfg["evaluation"]
+    ece_bins = int(eval_cfg.get("ece_bins", 15))
+    coverage_target = float(eval_cfg.get("coverage_target", 0.80))
+    num_classes = int(cfg["model"].get("num_classes", 6))
+
     ood_ens_metrics = compute_all_metrics(
         y_true=ood_labels,
         logits=ood_logits_ens,
-        ece_bins=int(eval_cfg.get("ece_bins", 15)),
-        coverage_target=float(eval_cfg.get("coverage_target", 0.80)),
+        ece_bins=ece_bins,
+        coverage_target=coverage_target,
+    )
+    ood_cal_ens_metrics = compute_all_metrics_from_probs(
+        y_true=ood_labels,
+        probs=ood_cal_probs_ens,
+        ece_bins=ece_bins,
+        coverage_target=coverage_target,
+    )
+    ood_ens_diag = compute_per_class_diagnostics(
+        y_true=ood_labels,
+        y_pred=np.argmax(ood_cal_probs_ens, axis=1),
+        num_classes=num_classes,
     )
 
     # Anomaly detection
@@ -541,14 +682,25 @@ def main() -> None:
         anomalies.append(f"Potential class collapse on ID Val (min unique predicted classes = {min_val_classes}).")
     if min_ood_classes <= 2:
         anomalies.append(f"Potential class collapse on OOD Test (min unique predicted classes = {min_ood_classes}).")
-    if ood_summary["ece"]["mean"] > id_summary["ece"]["mean"] + 0.05:
+    if ood_cal_summary["ece"]["mean"] > id_cal_summary["ece"]["mean"] + 0.05:
         anomalies.append(
-            f"Elevated calibration error on OOD (ECE={ood_summary['ece']['mean']:.4f} vs ID ECE={id_summary['ece']['mean']:.4f})."
+            f"Elevated calibration error on OOD (Calibrated ECE={ood_cal_summary['ece']['mean']:.4f} vs ID ECE={id_cal_summary['ece']['mean']:.4f})."
         )
     if device.type != "cuda":
         anomalies.append("Executed on CPU (no CUDA GPU available in this VM); CUDA AMP float16 path activates automatically on GPU.")
 
-    report_md = format_markdown_report(stats, id_summary, ood_summary, ood_ens_metrics, anomalies)
+    report_md = format_markdown_report(
+        stats=stats,
+        id_summary=id_summary,
+        id_cal_summary=id_cal_summary,
+        ood_summary=ood_summary,
+        ood_cal_summary=ood_cal_summary,
+        ood_ens=ood_ens_metrics,
+        ood_cal_ens=ood_cal_ens_metrics,
+        ood_ens_diag=ood_ens_diag,
+        mean_temp=mean_temp,
+        anomalies=anomalies,
+    )
     print("\n" + report_md)
 
     # Save reports atomically
@@ -561,17 +713,27 @@ def main() -> None:
         "device": str(device),
         "smoke_test": bool(args.smoke_test),
         "dataset_stats": stats,
+        "mean_temperature": mean_temp,
         "id_val_summary": id_summary,
+        "id_val_cal_summary": id_cal_summary,
         "ood_test_summary": ood_summary,
+        "ood_test_cal_summary": ood_cal_summary,
         "ood_test_ensemble": ood_ens_metrics,
+        "ood_test_cal_prob_ensemble": ood_cal_ens_metrics,
+        "ood_per_class_diagnostics": ood_ens_diag,
         "anomalies": anomalies,
         "folds": [
             {
                 "fold": r["fold"],
                 "best_epoch": r["best_epoch"],
+                "temperature": r["temperature"],
                 "checkpoint": r["checkpoint"],
                 "id_val_metrics": r["id_val_metrics"],
+                "id_val_cal_metrics": r["id_val_cal_metrics"],
                 "ood_test_metrics": r["ood_test_metrics"],
+                "ood_cal_metrics": r["ood_cal_metrics"],
+                "id_val_diagnostics": r["id_val_diagnostics"],
+                "ood_diagnostics": r["ood_diagnostics"],
                 "val_unique_pred_classes": r["val_unique_pred_classes"],
                 "ood_unique_pred_classes": r["ood_unique_pred_classes"],
             }
