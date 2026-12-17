@@ -285,3 +285,26 @@ def test_panda2000_stratified_sharding_and_ordinal_emd_loss(tmp_path: Path):
     assert l_far.item() > l_near.item() + 1.0
 
 
+def test_unpack_downloaded_slide_raw_and_zip(tmp_path: Path):
+    import zipfile
+    from extract_phikonv2 import unpack_downloaded_slide
+
+    # Case 1: raw .tiff file
+    d1 = tmp_path / "raw_case"
+    d1.mkdir()
+    f1 = d1 / "slide_a.tiff"
+    f1.write_bytes(b"fake_tiff")
+    assert unpack_downloaded_slide(d1, "slide_a", ext=".tiff") == f1
+
+    # Case 2: zipped .tiff.zip file -> unpacked and .zip removed
+    d2 = tmp_path / "zip_case"
+    d2.mkdir()
+    z2 = d2 / "slide_b.tiff.zip"
+    with zipfile.ZipFile(z2, "w") as zf:
+        zf.writestr("slide_b.tiff", b"fake_tiff_from_zip")
+    out2 = unpack_downloaded_slide(d2, "slide_b", ext=".tiff")
+    assert out2.exists() and out2.name == "slide_b.tiff"
+    assert not z2.exists()
+
+
+

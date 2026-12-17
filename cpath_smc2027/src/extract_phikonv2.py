@@ -362,6 +362,73 @@ def select_shard(slide_ids: List[str], shard_idx: int = 0, num_shards: int = 1) 
     return [sid for i, sid in enumerate(slide_ids) if (i % num_shards) == shard_idx]
 
 
+def unpack_downloaded_slide(tmp_dir: Path, slide_id: str, ext: str = ".tiff") -> Path:
+    """Resolve a downloaded Kaggle slide file (handling raw .tiff or .tiff.zip) in tmp_dir."""
+    import zipfile
+
+    raw_file = tmp_dir / f"{slide_id}{ext}"
+    zip_file = tmp_dir / f"{slide_id}{ext}.zip"
+    if zip_file.exists():
+        with zipfile.ZipFile(zip_file, "r") as zf:
+            zf.extractall(tmp_dir)
+        zip_file.unlink(missing_ok=True)
+    if raw_file.exists():
+        return raw_file
+    # Fallback: check nested path if zip preserved subdirectories (e.g. train_images/<id>.tiff)
+    matches = list(tmp_dir.rglob(f"{slide_id}{ext}"))
+    if matches:
+        return matches[0]
+    raise FileNotFoundError(f"Expected {slide_id}{ext} inside {tmp_dir} after download/unzip")
+
+
+def download_kaggle_slide(
+    competition: str,
+    slide_id: str,
+    tmp_dir: Path,
+    remote_prefix: str = "train_images",
+    ext: str = ".tiff",
+    max_retries: int = 2,
+) -> Path:
+    """Download a single WSI slide from a Kaggle competition into tmp_dir (handles zip & retries)."""
+    import subprocess
+
+    slide_tmp = tmp_dir / slide_id
+    slide_tmp.mkdir(parents=True, exist_ok=True)
+    remote_file = f"{remote_prefix}/{slide_id}{ext}" if remote_prefix else f"{slide_id}{ext}"
+
+    last_err = ""
+    for attempt in range(1, max_retries + 1):
+        proc = subprocess.run(
+            [
+                "kaggle",
+                "competitions",
+                "download",
+                "-c",
+                competition,
+                "-f",
+                remote_file,
+                "-p",
+                str(slide_tmp),
+                "--force",
+                "-q",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            return unpack_downloaded_slide(slide_tmp, slide_id, ext=ext)
+        last_err = (proc.stderr or proc.stdout or "").strip()
+        if "403" in last_err or "Forbidden" in last_err:
+            raise RuntimeError(
+                f"Kaggle 403 Forbidden for '{competition}'. Please accept the competition rules once at "
+                f"https://www.kaggle.com/competitions/{competition}/rules then re-run.\nDetails: {last_err}"
+            )
+        if attempt < max_retries:
+            time.sleep(2.0 * attempt)
+
+    raise RuntimeError(f"Failed to download {remote_file} from Kaggle '{competition}': {last_err}")
+
+
 def run_extraction(
     raw_data_dir: Path,
     metadata_csv: Path,
@@ -377,8 +444,15 @@ def run_extraction(
     limit: Optional[int] = None,
     shard_idx: int = 0,
     num_shards: int = 1,
+    kaggle_competition: Optional[str] = None,
+    kaggle_prefix: str = "train_images",
+    stream_tmp_dir: Optional[Path] = None,
+    prefetch_workers: int = 2,
 ) -> dict:
-    """Extract Phikon-v2 features for all (or `--limit N` / sharded) slides in metadata_csv."""
+    """Extract Phikon-v2 features for all (or `--limit N` / sharded / Kaggle-streamed) slides."""
+    from concurrent.futures import ThreadPoolExecutor
+    import shutil
+
     if not metadata_csv.exists():
         raise FileNotFoundError(f"Metadata CSV not found: {metadata_csv}")
 
@@ -396,8 +470,9 @@ def run_extraction(
     skipped = len(slide_ids) - len(pending)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    stream_note = f" | Stream=kaggle:{kaggle_competition}" if kaggle_competition else ""
     print(
-        f"[extract_phikonv2] Model={model_name} | Device={device} | "
+        f"[extract_phikonv2] Model={model_name} | Device={device}{stream_note} | "
         f"Shard={shard_idx}/{num_shards} | Total={len(slide_ids)}, Pending={len(pending)}, Skipped(resumed)={skipped}"
     )
 
@@ -419,8 +494,7 @@ def run_extraction(
     t_start = time.perf_counter()
     verbose_each = len(pending) <= 50
 
-    for sid in tqdm(pending, desc="Extracting Phikon-v2"):
-        mode, source_path = locate_slide_source(raw_data_dir, sid, input_mode=input_mode)
+    def _process_single_slide(sid: str, mode: str, source_path: Path) -> int:
         if mode == "patches":
             ds = PreTiledPatchDataset(
                 patch_dir=source_path,
@@ -456,14 +530,61 @@ def run_extraction(
 
         out_h5 = output_dir / f"{sid}.h5"
         save_h5_atomic(out_h5, features, coords)
-        extracted_count += 1
-        patch_counts.append(int(features.shape[0]))
-        if verbose_each or (extracted_count % 50 == 0):
-            rate = (time.perf_counter() - t_start) / extracted_count
-            print(
-                f"  [OK {extracted_count}/{len(pending)}] {sid}: feature shape={features.shape} "
-                f"({features.dtype}), {rate:.2f}s/slide"
-            )
+        return int(features.shape[0])
+
+    if kaggle_competition:
+        tmp_root = Path(stream_tmp_dir or "/tmp/panda_stream")
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        max_inflight = max(1, int(prefetch_workers)) + 1
+        with ThreadPoolExecutor(max_workers=max(1, int(prefetch_workers))) as pool:
+            inflight = {}
+            next_idx = 0
+            # Seed prefetch window
+            while next_idx < len(pending) and len(inflight) < max_inflight:
+                s = pending[next_idx]
+                inflight[s] = pool.submit(
+                    download_kaggle_slide, kaggle_competition, s, tmp_root, kaggle_prefix
+                )
+                next_idx += 1
+
+            for sid in tqdm(pending, desc="Streaming & Extracting Phikon-v2"):
+                fut = inflight.pop(sid)
+                # Keep prefetch queue filled while GPU processes current slide
+                while next_idx < len(pending) and len(inflight) < max_inflight:
+                    s = pending[next_idx]
+                    inflight[s] = pool.submit(
+                        download_kaggle_slide, kaggle_competition, s, tmp_root, kaggle_prefix
+                    )
+                    next_idx += 1
+
+                slide_tmp_dir = tmp_root / sid
+                try:
+                    wsi_path = fut.result()
+                    n_patches = _process_single_slide(sid, "wsi", wsi_path)
+                finally:
+                    # Immediately delete downloaded .tiff so disk stays < 500 MB
+                    shutil.rmtree(slide_tmp_dir, ignore_errors=True)
+
+                extracted_count += 1
+                patch_counts.append(n_patches)
+                if verbose_each or (extracted_count % 25 == 0):
+                    rate = (time.perf_counter() - t_start) / extracted_count
+                    print(
+                        f"  [OK {extracted_count}/{len(pending)}] {sid}: patches={n_patches}, "
+                        f"{rate:.2f}s/slide (cleaned temp .tiff)"
+                    )
+    else:
+        for sid in tqdm(pending, desc="Extracting Phikon-v2"):
+            mode, source_path = locate_slide_source(raw_data_dir, sid, input_mode=input_mode)
+            n_patches = _process_single_slide(sid, mode, source_path)
+            extracted_count += 1
+            patch_counts.append(n_patches)
+            if verbose_each or (extracted_count % 50 == 0):
+                rate = (time.perf_counter() - t_start) / extracted_count
+                print(
+                    f"  [OK {extracted_count}/{len(pending)}] {sid}: patches={n_patches}, "
+                    f"{rate:.2f}s/slide"
+                )
 
     elapsed = time.perf_counter() - t_start
     sec_per_slide = elapsed / max(1, extracted_count)
@@ -520,6 +641,30 @@ def main() -> None:
         default=1,
         help="Total number of disjoint shards.",
     )
+    parser.add_argument(
+        "--kaggle-competition",
+        type=str,
+        default=None,
+        help="Stream slides one-by-one from a Kaggle competition (e.g. prostate-cancer-grade-assessment) and delete temp .tiff after extraction.",
+    )
+    parser.add_argument(
+        "--kaggle-prefix",
+        type=str,
+        default="train_images",
+        help="Remote subfolder prefix inside Kaggle competition (default: train_images).",
+    )
+    parser.add_argument(
+        "--stream-tmp-dir",
+        type=str,
+        default="/tmp/panda_stream",
+        help="Temporary directory for streamed slides (cleaned immediately per slide).",
+    )
+    parser.add_argument(
+        "--prefetch-workers",
+        type=int,
+        default=2,
+        help="Number of background download workers when streaming from Kaggle.",
+    )
     args = parser.parse_args()
 
     with open(args.config, "r", encoding="utf-8") as f:
@@ -562,6 +707,10 @@ def main() -> None:
         limit=args.limit,
         shard_idx=args.shard_idx,
         num_shards=args.num_shards,
+        kaggle_competition=args.kaggle_competition,
+        kaggle_prefix=args.kaggle_prefix,
+        stream_tmp_dir=Path(args.stream_tmp_dir) if args.stream_tmp_dir else None,
+        prefetch_workers=args.prefetch_workers,
     )
 
 
