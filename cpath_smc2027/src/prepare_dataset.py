@@ -236,8 +236,15 @@ def prepare_sicapv2_local(
 def prepare_panda_local(
     panda_csv: Path,
     metadata_csv: Path,
+    max_per_center: Optional[int] = None,
+    seed: int = 42,
 ) -> Path:
-    """Convert official Kaggle PANDA train.csv into standardized metadata.csv."""
+    """Convert official Kaggle PANDA train.csv into standardized metadata.csv.
+
+    If `max_per_center` is set (e.g. 1000 for PANDA-2000), performs stratified
+    sampling by ISUP `label` within each `center` so both ID and OOD pools keep
+    realistic class proportions.
+    """
     df = pd.read_csv(panda_csv)
     required = {"image_id", "data_provider", "isup_grade"}
     missing = required - set(df.columns)
@@ -257,6 +264,22 @@ def prepare_panda_local(
             "center": df["data_provider"].astype(str).str.strip().str.lower(),
         }
     )
+
+    if max_per_center is not None and max_per_center > 0:
+        from sklearn.model_selection import StratifiedShuffleSplit
+
+        sampled_parts = []
+        for center_name, grp in out.groupby("center", sort=True):
+            if len(grp) <= max_per_center:
+                sampled_parts.append(grp)
+                continue
+            sss = StratifiedShuffleSplit(
+                n_splits=1, train_size=max_per_center, random_state=seed
+            )
+            idx, _ = next(sss.split(grp, grp["label"]))
+            sampled_parts.append(grp.iloc[idx])
+        out = pd.concat(sampled_parts, ignore_index=True)
+
     metadata_csv.parent.mkdir(parents=True, exist_ok=True)
     tmp_csv = metadata_csv.with_suffix(".csv.tmp")
     out.to_csv(tmp_csv, index=False)
@@ -278,6 +301,12 @@ def main() -> None:
     parser.add_argument("--raw-data-dir", type=str, required=True)
     parser.add_argument("--metadata-csv", type=str, required=True)
     parser.add_argument("--source-path", type=str, default=None, help="Local SICAPv2 root or PANDA train.csv")
+    parser.add_argument(
+        "--max-per-center",
+        type=int,
+        default=None,
+        help="Optional stratified cap per center for PANDA (e.g. 1000 for PANDA-2000).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -290,7 +319,12 @@ def main() -> None:
     elif args.dataset == "panda_local":
         if not args.source_path:
             raise ValueError("--source-path (PANDA train.csv) is required for panda_local")
-        prepare_panda_local(Path(args.source_path), Path(args.metadata_csv))
+        prepare_panda_local(
+            Path(args.source_path),
+            Path(args.metadata_csv),
+            max_per_center=args.max_per_center,
+            seed=args.seed,
+        )
 
 
 if __name__ == "__main__":

@@ -75,6 +75,37 @@ def compute_class_weights(
     return torch.tensor(weights, dtype=torch.float32)
 
 
+class CEWithEMDLoss(nn.Module):
+    """Cross-Entropy combined with squared Earth Mover's Distance (CDF L2) for ordinal ISUP grading.
+
+    Penalizes large ordinal jumps (e.g., ISUP 4 -> 1) quadratically while keeping
+    standard Softmax class probabilities intact for calibration (ECE/Temperature Scaling).
+    """
+
+    def __init__(
+        self,
+        weight: Optional[torch.Tensor] = None,
+        label_smoothing: float = 0.0,
+        ordinal_weight: float = 0.5,
+    ) -> None:
+        super().__init__()
+        self.ce = nn.CrossEntropyLoss(weight=weight, label_smoothing=label_smoothing)
+        self.ordinal_weight = float(ordinal_weight)
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        ce_loss = self.ce(logits, target)
+        if self.ordinal_weight <= 0.0:
+            return ce_loss
+        num_classes = logits.shape[-1]
+        probs = torch.softmax(logits.float(), dim=-1)
+        cdf_pred = torch.cumsum(probs, dim=-1)
+        one_hot = torch.nn.functional.one_hot(target, num_classes=num_classes).float()
+        cdf_true = torch.cumsum(one_hot, dim=-1)
+        # Squared EMD across class thresholds 0..K-2 (last CDF entry is always 1)
+        emd_loss = torch.mean(torch.sum((cdf_pred[:, :-1] - cdf_true[:, :-1]) ** 2, dim=-1))
+        return ce_loss + self.ordinal_weight * emd_loss
+
+
 def resolve_path(base: Path, path_str: str) -> Path:
     p = Path(path_str)
     return p if p.is_absolute() else base / p
@@ -230,13 +261,24 @@ def train_one_fold(
 
     cw_mode = str(train_cfg.get("class_weighting", "none"))
     label_smoothing = float(train_cfg.get("label_smoothing", 0.0))
+    loss_type = str(train_cfg.get("loss_type", "ce")).lower()
+    ordinal_weight = float(train_cfg.get("ordinal_weight", 0.5))
     class_weights = compute_class_weights(train_csv, num_classes=num_classes, mode=cw_mode)
     if class_weights is not None:
         class_weights = class_weights.to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
-    criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=label_smoothing)
+    if loss_type == "ce_emd":
+        criterion: nn.Module = CEWithEMDLoss(
+            weight=class_weights,
+            label_smoothing=label_smoothing,
+            ordinal_weight=ordinal_weight,
+        )
+    elif loss_type == "ce":
+        criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=label_smoothing)
+    else:
+        raise ValueError(f"Unknown loss_type: {loss_type}. Expected 'ce' or 'ce_emd'.")
     eval_criterion = nn.CrossEntropyLoss()
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
@@ -250,7 +292,7 @@ def train_one_fold(
     print(
         f"\n--- Fold {fold} | train={len(train_ds)} val={len(val_ds)} ood={len(ood_ds)} "
         f"| epochs={epochs} grad_accum={grad_accum} amp={amp_enabled} "
-        f"| cw={cw_mode} ls={label_smoothing:.2f} ---"
+        f"| loss={loss_type} (ord_w={ordinal_weight:.2f}) cw={cw_mode} ls={label_smoothing:.2f} ---"
     )
 
     for epoch in range(1, epochs + 1):
@@ -569,6 +611,16 @@ def main() -> None:
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--outputs-dir", type=str, default=None)
     parser.add_argument("--epochs", type=int, default=None, help="Override epochs (e.g. 1 for smoke test).")
+    parser.add_argument("--loss-type", type=str, choices=["ce", "ce_emd"], default=None, help="Override loss_type.")
+    parser.add_argument("--ordinal-weight", type=float, default=None, help="Override ordinal_weight for ce_emd.")
+    parser.add_argument(
+        "--class-weighting",
+        type=str,
+        choices=["none", "balanced", "sqrt_balanced"],
+        default=None,
+        help="Override class_weighting mode.",
+    )
+    parser.add_argument("--label-smoothing", type=float, default=None, help="Override label_smoothing.")
     parser.add_argument(
         "--folds",
         type=int,
@@ -585,6 +637,15 @@ def main() -> None:
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+
+    if args.loss_type is not None:
+        cfg["training"]["loss_type"] = args.loss_type
+    if args.ordinal_weight is not None:
+        cfg["training"]["ordinal_weight"] = args.ordinal_weight
+    if args.class_weighting is not None:
+        cfg["training"]["class_weighting"] = args.class_weighting
+    if args.label_smoothing is not None:
+        cfg["training"]["label_smoothing"] = args.label_smoothing
 
     storage_root = Path(cfg["paths"]["storage_root"])
     splits_dir = (

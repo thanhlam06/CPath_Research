@@ -206,7 +206,11 @@ class RawWSIPatchDataset(Dataset):
             thumb = np.array(self._slide.get_thumbnail((thumb_w, thumb_h)).convert("RGB"))
         else:
             if tifffile is not None and wsi_path.suffix.lower() in (".tif", ".tiff"):
-                arr = tifffile.imread(str(wsi_path))
+                with tifffile.TiffFile(str(wsi_path)) as tif:
+                    n_pages = len(tif.pages)
+                    lvl = min(level, max(0, n_pages - 1))
+                    self.level = lvl
+                    arr = tif.pages[lvl].asarray()
                 if arr.ndim == 2:
                     arr = np.stack([arr] * 3, axis=-1)
                 elif arr.shape[-1] > 3:
@@ -226,7 +230,7 @@ class RawWSIPatchDataset(Dataset):
 
         # Tile into non-overlapping 224x224 patches and filter background via Otsu mask
         all_candidates: List[Tuple[float, int, int]] = []
-        selected_coords: List[Tuple[int, int]] = []
+        selected_candidates: List[Tuple[float, int, int]] = []
 
         for y in range(0, h - patch_size + 1, patch_size):
             ty0 = int(y * scale_y)
@@ -239,19 +243,22 @@ class RawWSIPatchDataset(Dataset):
                 lvl0_y = int(round(y * self.downsample))
                 all_candidates.append((frac, lvl0_x, lvl0_y))
                 if frac >= tissue_threshold:
-                    selected_coords.append((lvl0_x, lvl0_y))
+                    selected_candidates.append((frac, lvl0_x, lvl0_y))
 
         # Safety fallback for very sparse slides or tiny images < 224px
-        if not selected_coords:
+        if not selected_candidates:
             if all_candidates:
                 all_candidates.sort(key=lambda t: t[0], reverse=True)
                 selected_coords = [(c[1], c[2]) for c in all_candidates[: max(1, min(8, len(all_candidates)))]]
             else:
                 selected_coords = [(0, 0)]
-
-        if max_patches is not None and len(selected_coords) > max_patches:
-            idx = np.linspace(0, len(selected_coords) - 1, max_patches, dtype=int)
-            selected_coords = [selected_coords[i] for i in idx]
+        else:
+            if max_patches is not None and len(selected_candidates) > max_patches:
+                # Prioritize patches with highest tissue fraction, then preserve spatial order
+                selected_candidates.sort(key=lambda t: t[0], reverse=True)
+                selected_candidates = selected_candidates[:max_patches]
+                selected_candidates.sort(key=lambda t: (t[2], t[1]))
+            selected_coords = [(c[1], c[2]) for c in selected_candidates]
 
         self.coords = selected_coords
 
@@ -344,6 +351,17 @@ def save_h5_atomic(h5_path: Path, features: np.ndarray, coords: np.ndarray) -> N
     os.replace(tmp_path, h5_path)
 
 
+def select_shard(slide_ids: List[str], shard_idx: int = 0, num_shards: int = 1) -> List[str]:
+    """Deterministically slice slide_ids into `num_shards` disjoint partitions."""
+    if num_shards < 1:
+        raise ValueError(f"num_shards must be >= 1, got {num_shards}")
+    if not (0 <= shard_idx < num_shards):
+        raise ValueError(f"shard_idx must be in [0, {num_shards - 1}], got {shard_idx}")
+    if num_shards == 1:
+        return slide_ids
+    return [sid for i, sid in enumerate(slide_ids) if (i % num_shards) == shard_idx]
+
+
 def run_extraction(
     raw_data_dir: Path,
     metadata_csv: Path,
@@ -357,8 +375,10 @@ def run_extraction(
     input_mode: str = "auto",
     max_patches_per_slide: Optional[int] = None,
     limit: Optional[int] = None,
+    shard_idx: int = 0,
+    num_shards: int = 1,
 ) -> dict:
-    """Extract Phikon-v2 features for all (or `--limit N`) slides in metadata_csv."""
+    """Extract Phikon-v2 features for all (or `--limit N` / sharded) slides in metadata_csv."""
     if not metadata_csv.exists():
         raise FileNotFoundError(f"Metadata CSV not found: {metadata_csv}")
 
@@ -367,6 +387,7 @@ def run_extraction(
         raise ValueError(f"metadata_csv missing 'slide_id' column. Found: {list(df.columns)}")
 
     slide_ids = df["slide_id"].astype(str).str.strip().drop_duplicates().tolist()
+    slide_ids = select_shard(slide_ids, shard_idx=shard_idx, num_shards=num_shards)
     if limit is not None and limit > 0:
         slide_ids = slide_ids[:limit]
 
@@ -377,7 +398,7 @@ def run_extraction(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
         f"[extract_phikonv2] Model={model_name} | Device={device} | "
-        f"Total={len(slide_ids)}, Pending={len(pending)}, Skipped(resumed)={skipped}"
+        f"Shard={shard_idx}/{num_shards} | Total={len(slide_ids)}, Pending={len(pending)}, Skipped(resumed)={skipped}"
     )
 
     if not pending:
@@ -396,6 +417,7 @@ def run_extraction(
     extracted_count = 0
     patch_counts: List[int] = []
     t_start = time.perf_counter()
+    verbose_each = len(pending) <= 50
 
     for sid in tqdm(pending, desc="Extracting Phikon-v2"):
         mode, source_path = locate_slide_source(raw_data_dir, sid, input_mode=input_mode)
@@ -436,18 +458,21 @@ def run_extraction(
         save_h5_atomic(out_h5, features, coords)
         extracted_count += 1
         patch_counts.append(int(features.shape[0]))
-        print(
-            f"  [OK] {sid}: feature shape={features.shape} ({features.dtype}), "
-            f"coords shape={coords.shape} ({coords.dtype}) -> {out_h5.name}"
-        )
+        if verbose_each or (extracted_count % 50 == 0):
+            rate = (time.perf_counter() - t_start) / extracted_count
+            print(
+                f"  [OK {extracted_count}/{len(pending)}] {sid}: feature shape={features.shape} "
+                f"({features.dtype}), {rate:.2f}s/slide"
+            )
 
     elapsed = time.perf_counter() - t_start
+    sec_per_slide = elapsed / max(1, extracted_count)
     gpu_mem_mb = (
         torch.cuda.max_memory_allocated(device) / (1024 ** 2) if device.type == "cuda" else 0.0
     )
     print(
         f"[extract_phikonv2] Done! extracted={extracted_count}, skipped={skipped}, "
-        f"avg_patches={np.mean(patch_counts):.1f}, elapsed={elapsed:.2f}s, "
+        f"avg_patches={np.mean(patch_counts):.1f}, elapsed={elapsed:.2f}s ({sec_per_slide:.2f}s/slide), "
         f"peak_gpu_mem={gpu_mem_mb:.1f} MB"
     )
     return {
@@ -456,6 +481,7 @@ def run_extraction(
         "skipped": skipped,
         "avg_patches": float(np.mean(patch_counts)) if patch_counts else 0.0,
         "elapsed_sec": elapsed,
+        "sec_per_slide": sec_per_slide,
         "peak_gpu_mem_mb": gpu_mem_mb,
         "device": str(device),
     }
@@ -481,6 +507,18 @@ def main() -> None:
         type=int,
         default=None,
         help="Limit extraction to first N slides (dry-run testing).",
+    )
+    parser.add_argument(
+        "--shard-idx",
+        type=int,
+        default=0,
+        help="0-based shard index for multi-session/parallel extraction.",
+    )
+    parser.add_argument(
+        "--num-shards",
+        type=int,
+        default=1,
+        help="Total number of disjoint shards.",
     )
     args = parser.parse_args()
 
@@ -522,6 +560,8 @@ def main() -> None:
             else ext_cfg.get("max_patches_per_slide")
         ),
         limit=args.limit,
+        shard_idx=args.shard_idx,
+        num_shards=args.num_shards,
     )
 
 

@@ -241,3 +241,47 @@ def test_diagnostics_temperature_scaling_and_class_weights(tmp_path: Path):
     # sqrt_balanced should be less extreme than full balanced
     assert (w_sqrt[2] / w_sqrt[0]) < (w_bal[2] / w_bal[0])
 
+
+def test_panda2000_stratified_sharding_and_ordinal_emd_loss(tmp_path: Path):
+    from extract_phikonv2 import select_shard
+    from prepare_dataset import prepare_panda_local
+    from train import CEWithEMDLoss
+
+    # 1. Stratified max_per_center sampling
+    rows = []
+    for c in ["karolinska", "radboud"]:
+        for i in range(60):
+            rows.append({"image_id": f"{c}_{i}", "data_provider": c, "isup_grade": i % 6})
+    panda_csv = tmp_path / "train.csv"
+    pd.DataFrame(rows).to_csv(panda_csv, index=False)
+
+    out_meta = tmp_path / "meta_sub.csv"
+    prepare_panda_local(panda_csv, out_meta, max_per_center=18, seed=42)
+    df = pd.read_csv(out_meta)
+    assert len(df) == 36
+    assert (df["center"] == "karolinska").sum() == 18
+    assert (df["center"] == "radboud").sum() == 18
+    # Every ISUP grade 0..5 should have exactly 3 slides per center
+    for c in ["karolinska", "radboud"]:
+        counts = df[df["center"] == c]["label"].value_counts().to_dict()
+        assert all(counts[g] == 3 for g in range(6))
+
+    # 2. Disjoint sharding covers all slide IDs exactly once
+    all_ids = [f"s_{i}" for i in range(25)]
+    s0 = select_shard(all_ids, shard_idx=0, num_shards=3)
+    s1 = select_shard(all_ids, shard_idx=1, num_shards=3)
+    s2 = select_shard(all_ids, shard_idx=2, num_shards=3)
+    assert set(s0).isdisjoint(s1) and set(s1).isdisjoint(s2) and set(s0).isdisjoint(s2)
+    assert sorted(s0 + s1 + s2) == sorted(all_ids)
+
+    # 3. Ordinal CEWithEMDLoss penalizes far-off grade jump (4 -> 1) strictly more than adjacent (4 -> 3)
+    loss_fn = CEWithEMDLoss(ordinal_weight=1.0)
+    target = torch.tensor([4], dtype=torch.long)
+    logits_near = torch.tensor([[-5.0, -5.0, -5.0, 5.0, -5.0, -5.0]])  # predicts ISUP 3 (dist=1)
+    logits_far = torch.tensor([[-5.0, 5.0, -5.0, -5.0, -5.0, -5.0]])   # predicts ISUP 1 (dist=3)
+    l_near = loss_fn(logits_near, target)
+    l_far = loss_fn(logits_far, target)
+    assert torch.isfinite(l_near) and torch.isfinite(l_far)
+    assert l_far.item() > l_near.item() + 1.0
+
+

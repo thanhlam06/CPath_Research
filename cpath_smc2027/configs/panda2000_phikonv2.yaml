@@ -1,0 +1,66 @@
+# PANDA-2000 Stratified Multi-Center Benchmark Config (IEEE SMC 2027)
+# ID Pool (5-fold CV): karolinska (1,000 stratified slides)
+# OOD Test Set:        radboud    (1,000 stratified slides)
+
+project:
+  name: "cpath_smc2027_panda2000_phikonv2_abmil"
+  seed: 42
+
+paths:
+  # Default Kaggle working root (override via CLI or notebook for Colab/Drive)
+  storage_root: "/kaggle/working/cpath_panda2000"
+  raw_data_dir: "/kaggle/input/prostate-cancer-grade-assessment/train_images"
+  metadata_csv: "data/metadata_panda2000.csv"
+  splits_dir: "data/splits_panda2000"
+  features_dir: "data/features_phikonv2"
+  outputs_dir: "outputs/panda2000_abmil"
+  local_cache_dir: "/tmp/cpath_panda2000_cache"
+
+extraction:
+  model_name: "owkin/phikon-v2"
+  embedding_dim: 1024
+  patch_size: 224
+  # Level 1 (~10x-20x in PANDA pyramidal TIFFs): 16x fewer pixels than level 0, preserves Gleason architecture
+  wsi_level: 1
+  tissue_threshold: 0.15
+  batch_size: 64
+  num_workers: 2
+  dtype: "float16"
+  input_mode: "wsi"
+  # Keep up to 256 richest-tissue patches per slide (~0.5 MB/slide -> ~1.0 GB for 2,000 slides)
+  max_patches_per_slide: 256
+
+splitting:
+  ood_center: "radboud"
+  official_split_col: null
+  official_test_value: "test"
+  n_splits: 5
+  seed: 42
+
+model:
+  name: "gated_abmil"
+  input_dim: 1024
+  hidden_dim: 256
+  attention_dim: 128
+  dropout: 0.25
+  num_classes: 6
+
+training:
+  epochs: 30
+  early_stopping_patience: 7
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  grad_accum_steps: 8
+  max_grad_norm: 1.0
+  use_amp: true
+  num_workers: 0
+  seed: 42
+  loss_type: "ce_emd"
+  ordinal_weight: 0.5
+  class_weighting: "sqrt_balanced"
+  label_smoothing: 0.05
+
+evaluation:
+  ece_bins: 15
+  coverage_target: 0.80
+  temperature_scaling: true
